@@ -19,12 +19,13 @@ Live site: https://fire-fetch.vercel.app
 
 - Links are cleaned (tracking bits like `?si=` removed) so everyone asking for the same video shares one saved answer. Popular videos open almost instantly.
 - If many people paste the same video at the same moment, the server looks it up only once.
-- Files download in 8 MB parts, 4 at a time, and the server pulls each part from the site in 4 MB pieces, 4 at a time. YouTube slows single connections down on purpose; parts avoid that (tested: 80 MB in about 3 seconds instead of about 2 minutes).
+- The server pulls each file from the site in 8 MB pieces, 3 at a time. YouTube slows single long connections down on purpose; pieces avoid that (tested: 80 MB in about 3 seconds instead of about 2 minutes).
+- The browser no longer asks 16 public "mirror" sites at the same time (they were often the slow ones that answered first).
 - Defaults to the best quality up to 1080p instead of huge 4K files.
 
 ## Why downloads don't fail
 
-- Every part retries by itself (up to 6 times in the browser, 5 times on the server).
+- If the connection drops, the page continues from the exact byte where it stopped (as many times as needed, as long as it keeps making progress). Every piece on the server retries up to 5 times.
 - If a site says a link has expired, the server fetches a brand-new link for the same quality and carries on from the same byte.
 - Old links (after 6 hours) are refreshed automatically instead of failing.
 - Big files on phones go to the browser's own downloader, which can pause and resume. Big files on computers are written straight to disk.

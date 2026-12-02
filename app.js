@@ -281,10 +281,11 @@ out.addEventListener("click", e => {
 addEventListener("resize", () => out.querySelectorAll(".item").forEach(movePill));
 
 /* ------------------------------------------------------------------ fast + unbreakable downloads
-   Files are pulled in 8 MB parts, 4 parts at the same time. Each part retries by itself up to
-   6 times, so a dropped connection or a hiccup never kills the whole download. */
-const SEG = 8 * 1024 * 1024, PAR = 4, SEG_TRIES = 6;
+   Each file comes down as one fast stream (the server pulls it from the site in parallel pieces).
+   If the connection drops, the page picks up again from the exact byte where it stopped, as
+   many times as needed, so a download never has to start over or fail half-way. */
 const MEM_LIMIT = (navigator.deviceMemory || 4) >= 4 ? 900e6 : 400e6;
+const MAX_STALLS = 8;
 const dlURL = f => API + "/api/dl?t=" + encodeURIComponent(f.token);
 
 async function errText(r) {
@@ -307,48 +308,6 @@ async function renewToken(f) {
   }
 }
 
-async function openPart(f, s, e) {
-  let last;
-  for (let a = 0; a < SEG_TRIES; a++) {
-    try {
-      const r = await fetch(dlURL(f), { headers: { Range: `bytes=${s}-${e}` } });
-      if (r.status === 206 || r.status === 200) return r;
-      last = await errText(r);
-      if (r.status === 410) await renewToken(f).catch(() => {});
-      else if (r.status === 416) throw last;
-    } catch (err) { last = err; }
-    await sleep(400 * 2 ** a);
-  }
-  throw last;
-}
-
-async function readInto(r, s, e, sink, onBytes) {
-  const rd = r.body.getReader();
-  let got = 0;
-  try {
-    for (;;) {
-      const { done, value } = await rd.read();
-      if (done) break;
-      if (got + value.length > e - s + 1) throw new Error("Too much data");
-      await sink.write(s + got, value); got += value.length; onBytes(value.length);
-    }
-    if (got !== e - s + 1) throw new Error("Connection dropped");
-  } catch (err) { onBytes(-got); throw err; }
-}
-
-async function runPart(f, s, e, sink, onBytes, firstResp) {
-  for (let a = 0; ; a++) {
-    try {
-      const r = firstResp || await openPart(f, s, e);
-      firstResp = null;
-      return await readInto(r, s, e, sink, onBytes);
-    } catch (err) {
-      if (a >= SEG_TRIES - 1) throw err;
-      await sleep(400 * 2 ** a);
-    }
-  }
-}
-
 function memSink(total) {
   let buf;
   try { buf = new Uint8Array(total); } catch { throw new Error("This file is too big for this device's memory. Pick a lower quality."); }
@@ -361,29 +320,48 @@ function fileSink(writable) {
     done: async () => { await chain; await writable.close(); return null; },
   };
 }
-
-// Downloads one file. Returns { data: Uint8Array|Blob|null, type, name }.
-async function grab(f, onBytes, makeSink = memSink) {
-  const first = await openPart(f, 0, SEG - 1);
-  const type = first.headers.get("content-type") || "application/octet-stream";
-  const nm = (/filename\*=UTF-8''([^;]+)/.exec(first.headers.get("content-disposition") || "") || [])[1];
-  const name = nm ? decodeURIComponent(nm) : "";
-  if (first.status === 200) {
-    // This site doesn't allow parts: take it in one go.
-    const rd = first.body.getReader(), parts = [];
-    for (;;) { const { done, value } = await rd.read(); if (done) break; parts.push(value); onBytes(value.length); }
-    const blob = new Blob(parts, { type });
-    if (makeSink !== memSink) { const sink = await makeSink(blob.size); await sink.write(0, blob); await sink.done(); return { data: null, type, name }; }
-    return { data: new Uint8Array(await blob.arrayBuffer()), type, name };
-  }
-  const total = parseInt((first.headers.get("content-range") || "").split("/")[1], 10);
-  if (!(total > 0)) throw new Error("The download didn't start properly. Try again.");
-  const sink = await makeSink(total);
+function partsSink() {   // size unknown: collect pieces
   const parts = [];
-  for (let s = 0; s < total; s += SEG) parts.push([s, Math.min(s + SEG, total) - 1]);
-  let i = 1;
-  const worker = async () => { while (i < parts.length) { const [s, e] = parts[i++]; await runPart(f, s, e, sink, onBytes); } };
-  await Promise.all([runPart(f, ...parts[0], sink, onBytes, first), ...Array.from({ length: Math.min(PAR - 1, parts.length - 1) }, worker)]);
+  return { write: (pos, data) => { parts.push(data); }, done: async () => new Uint8Array(await new Blob(parts).arrayBuffer()) };
+}
+
+// Downloads one file. Returns { data: Uint8Array|null, type, name }.
+async function grab(f, onBytes, makeSink = memSink) {
+  let got = 0, total = 0, sink = null, type = "application/octet-stream", name = "", resumable = true, stalls = 0, lastErr;
+  while (stalls < MAX_STALLS) {
+    const before = got;
+    try {
+      const r = await fetch(dlURL(f), { headers: { Range: `bytes=${got}-` } });
+      if (r.status === 410) { await renewToken(f).catch(() => {}); throw await errText(r); }
+      if (r.status === 416 && total && got >= total) break;
+      if (r.status !== 206 && r.status !== 200) throw await errText(r);
+      if (!sink) {
+        type = r.headers.get("content-type") || type;
+        const nm = (/filename\*=UTF-8''([^;]+)/.exec(r.headers.get("content-disposition") || "") || [])[1];
+        name = nm ? decodeURIComponent(nm) : "";
+        total = r.status === 206 ? parseInt((r.headers.get("content-range") || "").split("/")[1], 10) || 0 : +r.headers.get("content-length") || 0;
+        resumable = r.status === 206;
+        sink = total ? await makeSink(total) : partsSink();
+      } else if (r.status === 200) {
+        // the site doesn't allow resuming: start this file again from the beginning
+        onBytes(-got); got = 0; if (!total) sink = partsSink();   // fixed-size stores are simply overwritten
+      }
+      const rd = r.body.getReader();
+      for (;;) {
+        const { done, value } = await rd.read();
+        if (done) break;
+        await sink.write(got, value); got += value.length; onBytes(value.length);
+      }
+      if (!total || got >= total) break;
+      throw new Error("Connection dropped");
+    } catch (err) {
+      lastErr = err;
+      if (got > before) stalls = 0; else stalls++;   // progress resets the counter: slow networks still finish
+      if (!resumable && sink) { onBytes(-got); got = 0; if (!total) sink = partsSink(); }
+      await sleep(Math.min(400 * 2 ** stalls, 8000));
+    }
+  }
+  if (stalls >= MAX_STALLS) throw lastErr || new Error("Download failed. Try again.");
   return { data: await sink.done(), type, name };
 }
 

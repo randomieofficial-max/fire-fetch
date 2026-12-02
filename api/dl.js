@@ -1,18 +1,18 @@
 // Fire Fetch download step: passes the chosen file to the visitor with its real title as the name.
 //
 // Why downloads don't fail any more:
-// - The file is fetched from the site in small 4 MB pieces, 4 pieces at a time (much faster
-//   than one long connection, which sites like YouTube slow down on purpose).
+// - The file is fetched from the site in 8 MB pieces, 3 pieces at a time (much faster than one
+//   long connection, which sites like YouTube slow down on purpose).
 // - Every piece is retried up to 5 times. If the site says the link has expired (403/404/410),
 //   this step gets a brand-new link by itself and carries on from the same byte.
-// - It understands "Range" requests, so the page can download big files in parallel parts and
-//   the browser can resume a paused download.
+// - It understands "Range" requests, so the page (or the browser's own downloader) can pick up a
+//   dropped download from the exact byte where it stopped.
 import crypto from "node:crypto";
 
 const SECRET = process.env.DL_SECRET || "";
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0 Safari/537.36";
-const PIECE = 4 * 1024 * 1024;
-const WINDOW = 4;
+const PIECE = 8 * 1024 * 1024;
+const WINDOW = 3;
 const TRIES = 5;
 const fresh = new Map(); // video+format -> newest working link (shared by everyone on this server)
 const refreshing = new Map();

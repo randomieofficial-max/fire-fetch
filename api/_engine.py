@@ -1,4 +1,4 @@
-"""Fire Fetch engine (shared by api/info.py and its copies info2…info5): reads a video link and lists every file that can be downloaded.
+"""Fire Fetch engine (shared by api/info.py and api/info2.py): reads a video link and lists every file that can be downloaded.
 
 Speed + scale design:
 - Links are cleaned first (tracking junk removed), so every visitor asking for the same
@@ -39,16 +39,7 @@ YT_CLIENTS = [["default"], ["tv_embedded"], ["android"], ["mweb"]]
 JS_CLIENTS = {"mweb"}
 _yt_order = list(range(len(YT_CLIENTS)))
 _yt_lock = threading.Lock()
-_yt_blocked = []  # times this server was fully blocked by YouTube recently
 
-
-def server_blocked():
-    """True when YouTube has blocked this server twice in the last 3 minutes. Then it answers
-    'busy' within about a second, so the page moves on to the next server quickly."""
-    now = time.time()
-    with _yt_lock:
-        _yt_blocked[:] = [t for t in _yt_blocked if now - t < 180]
-        return len(_yt_blocked) >= 2
 
 PIPED_DEFAULT = ["https://pipedapi.kavin.rocks", "https://api.piped.private.coffee", "https://pipedapi.adminforge.de"]
 INVIDIOUS_DEFAULT = ["https://inv.nadeko.net", "https://invidious.nerdvpn.de", "https://yewtu.be"]
@@ -457,9 +448,8 @@ def youtube(url, last_chance=False):
     """Try working methods fast, best-known first. A second method starts if the first is slow
     (hedging), so a stuck request never makes the visitor wait long."""
     warm_deno()
-    degraded = server_blocked() and not last_chance
     with _yt_lock:
-        order = list(_yt_order)[:1] if degraded else list(_yt_order)
+        order = list(_yt_order)
     errors, fallback = [], None
     pool = ThreadPoolExecutor(max_workers=len(order))
     try:
@@ -486,7 +476,6 @@ def youtube(url, last_chance=False):
                     items = []
                 if items and rich(items):
                     with _yt_lock:  # remember the winner for next time
-                        _yt_blocked.clear()
                         if idx in _yt_order:
                             _yt_order.remove(idx)
                         _yt_order.insert(0, idx)
@@ -498,9 +487,6 @@ def youtube(url, last_chance=False):
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
 
-    if any("not a bot" in e for e in errors) and not fallback:
-        with _yt_lock:
-            _yt_blocked.append(time.time())
     if YT_PROXY and not fallback:
         try:
             items = via_ytdlp(url, ["default"], YT_PROXY)
@@ -508,8 +494,6 @@ def youtube(url, last_chance=False):
                 return items
         except Exception as e:  # noqa: BLE001
             errors.append("proxy: " + str(e))
-    if degraded and not fallback:
-        raise RuntimeError(errors[0] if errors else "server busy")
     if fallback:
         return fallback
     vid = youtube_id(url)
@@ -569,6 +553,8 @@ def friendly_error(msg, platform):
             return "This YouTube video is blocked in our server's country."
         if "unavailable" in m or "removed" in m or "terminated" in m:
             return "This YouTube video is unavailable or was removed."
+        if "not a bot" in m:
+            return "YouTube is blocking our servers for this video right now. Try again in a few minutes."
         return "YouTube is busy right now. Try again in a few seconds."
     if "authentication is required" in m or "logged-in" in m or "cookies" in m:
         return "This site only lets signed-in accounts fetch videos right now, so Fire Fetch can't get this one."
@@ -663,9 +649,9 @@ class handler(BaseHTTPRequestHandler):
         fresh = bool(qs.get("fresh"))
         t0 = time.time()
         try:
-            # info … info5 are the same engine on separate servers (separate internet addresses).
-            # If YouTube blocks one, the page simply asks the next one.
-            last_chance = urlparse(self.path).path.rstrip("/").endswith("info5")
+            # info and info2 are the same engine on separate servers (separate internet addresses).
+            # If YouTube blocks one, the page asks the other, which also tries public mirrors.
+            last_chance = urlparse(self.path).path.rstrip("/").endswith("info2")
             items, hit = cached_lookup(url, platform, fresh, last_chance)
         except Exception as e:  # noqa: BLE001
             msg = str(e)

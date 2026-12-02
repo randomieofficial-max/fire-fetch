@@ -11,18 +11,6 @@
       "maxDuration": 60,
       "memory": 1024
     },
-    "api/info3.py": {
-      "maxDuration": 60,
-      "memory": 1024
-    },
-    "api/info4.py": {
-      "maxDuration": 60,
-      "memory": 1024
-    },
-    "api/info5.py": {
-      "maxDuration": 60,
-      "memory": 1024
-    },
     "api/dl.js": {
       "maxDuration": 300
     }

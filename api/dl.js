@@ -68,7 +68,7 @@ async function refresh(src, origin) {
   if (!refreshing.has(key)) {
     refreshing.set(key, (async () => {
       let j = {}, ok = false;
-      for (const ep of ["info", "info2", "info3", "info4", "info5"]) {   // same engine on 5 servers
+      for (const ep of ["info", "info2"]) {   // same engine on 2 servers
         const r = await fetch(`${origin}/api/${ep}?url=${encodeURIComponent(d.p)}&fresh=${Date.now()}`, { signal: AbortSignal.timeout(55000) }).catch(() => null);
         j = r ? await r.json().catch(() => ({})) : {};
         if (r && r.ok && j.items) { ok = true; break; }

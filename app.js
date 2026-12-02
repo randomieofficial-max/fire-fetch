@@ -7,8 +7,8 @@ $("#yr").textContent = new Date().getFullYear();
 // it still talks to the Vercel engine.
 const API = /(^|\.)vercel\.app$|^localhost$|^127\.0\.0\.1$/.test(location.hostname) ? "" : "https://fire-fetch.vercel.app";
 const sleep = ms => new Promise(r => setTimeout(r, ms));
-// Five copies of the engine on separate servers. If YouTube blocks one, the next one is asked.
-const ENGINES = ["/api/info", "/api/info2", "/api/info3", "/api/info4", "/api/info5"];
+// Two copies of the engine on separate servers. If YouTube blocks one, the other is asked.
+const ENGINES = ["/api/info", "/api/info2"];
 
 let ci = 0;
 document.querySelectorAll("[data-split]").forEach(r => {
@@ -141,7 +141,7 @@ async function fetchIt() {
         if (signal.aborted) return;
         lastErr = e instanceof TypeError ? new Error("Couldn't reach Fire Fetch. Check your internet connection and try again.") : e;
       }
-      if (a < ENGINES.length - 1) { say(a ? `Still trying, server ${a + 2} of ${ENGINES.length}…` : "Busy for a second, trying another server…"); await sleep(150); }
+      if (a < ENGINES.length - 1) { say("Busy for a second, trying our second server…"); await sleep(150); }
     }
     if (my !== seq) return;
     if (!data) throw lastErr;

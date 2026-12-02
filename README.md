@@ -9,7 +9,7 @@ Live site: https://fire-fetch.vercel.app
 - index.html: the page (design, styles, layout)
 - app.js: everything that happens in the browser (animations, fetching links, the quality picker, fast part-by-part downloading, joining HD picture and sound)
 - api/_engine.py: the server engine that reads a link and lists every downloadable file (yt-dlp, several YouTube methods, caching)
-- api/info.py, info2.py … info5.py: five copies of the engine that Vercel runs on separate servers. YouTube sometimes blocks one server's internet address; the page then asks the next copy
+- api/info.py, api/info2.py: two copies of the engine that Vercel runs on separate servers. If YouTube blocks one server's internet address, the page asks the other
 - api/dl.js: server step that passes a chosen file to the visitor with its real title as the file name
 - requirements.txt: tells Vercel to install yt-dlp and deno (deno helps YouTube get past its "are you a bot" wall)
 - package.json: tells Vercel the JavaScript settings

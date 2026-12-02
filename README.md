@@ -31,9 +31,14 @@ Live site: https://fire-fetch.vercel.app
 - Big files on phones go to the browser's own downloader, which can pause and resume. Big files on computers are written straight to disk.
 - If the joiner (for HD picture + sound) can't load, it tries a second server, and if that fails too you still get the picture and sound as two files.
 
-## Optional: YT_PROXY
+## YouTube blocks (important)
 
-YouTube sometimes blocks big server companies. Fire Fetch already tries 4 different YouTube methods. If you ever want an extra backup, buy a "residential proxy" and add its address in Vercel as an environment variable named `YT_PROXY` (for example `http://user:pass@host:port`). It is only used when everything else is blocked.
+YouTube shows a "confirm you're not a bot" wall to many videos when they are requested from big server companies (Vercel, Amazon, Google Cloud). Fire Fetch tries 4 YouTube methods on 2 servers, but for many popular videos all of them are blocked. Every serious downloader site solves this the same way:
+
+- `YT_PROXY` (best): buy a "residential proxy" and add its address in Vercel as an environment variable named `YT_PROXY` (for example `http://user:pass@host:port`). It is only used when YouTube blocks the normal way, so it uses very little proxy data.
+- `YT_COOKIES` (free, but risky): the cookies.txt text of a spare YouTube account. YouTube can ban that account, so never use your main one.
+
+Both are optional and only used when everything else is blocked.
 
 ## How to put it online yourself (Vercel)
 

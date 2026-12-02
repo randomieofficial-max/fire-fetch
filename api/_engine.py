@@ -26,6 +26,7 @@ import yt_dlp
 
 SECRET = os.environ.get("DL_SECRET", "").encode()
 YT_PROXY = os.environ.get("YT_PROXY", "").strip()  # optional: residential proxy, used only if YouTube blocks us
+YT_COOKIES = os.environ.get("YT_COOKIES", "").strip()  # optional: cookies.txt text of a spare YouTube account
 KEEP_HEADERS = {"user-agent", "referer", "origin", "accept", "accept-language", "cookie"}
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0 Safari/537.36"
 TOKEN_LIFE = 6 * 3600
@@ -316,7 +317,17 @@ def ytdlp_formats(ydl, info):
     return rows
 
 
-def via_ytdlp(url, clients=None, proxy=None):
+def cookie_file():
+    if not YT_COOKIES:
+        return None
+    path = "/tmp/yt_cookies.txt"
+    if not os.path.exists(path):
+        with open(path, "w") as f:
+            f.write(YT_COOKIES.replace("\\n", "\n").replace("\\t", "\t") + "\n")
+    return path
+
+
+def via_ytdlp(url, clients=None, proxy=None, cookies=None):
     opts = {
         "quiet": True,
         "no_warnings": True,
@@ -333,6 +344,11 @@ def via_ytdlp(url, clients=None, proxy=None):
         opts["js_runtimes"] = {"deno": {"path": deno}} if deno else {}
     if proxy:
         opts["proxy"] = proxy
+    if cookies:
+        opts["cookiefile"] = cookies
+        deno = deno_path()
+        if deno:
+            opts["js_runtimes"] = {"deno": {"path": deno}}
     expires = int(time.time()) + TOKEN_LIFE
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(url, download=False)
@@ -494,6 +510,13 @@ def youtube(url, last_chance=False):
                 return items
         except Exception as e:  # noqa: BLE001
             errors.append("proxy: " + str(e))
+    if YT_COOKIES and not fallback:
+        try:
+            items = via_ytdlp(url, ["default"], YT_PROXY or None, cookie_file())
+            if items:
+                return items
+        except Exception as e:  # noqa: BLE001
+            errors.append("cookies: " + str(e))
     if fallback:
         return fallback
     vid = youtube_id(url)

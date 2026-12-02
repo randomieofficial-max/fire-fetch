@@ -3,7 +3,15 @@
     "iad1"
   ],
   "functions": {
-    "api/info*.py": {
+    "api/info.py": {
+      "maxDuration": 60,
+      "memory": 1024
+    },
+    "api/info2.py": {
+      "maxDuration": 60,
+      "memory": 1024
+    },
+    "api/info3.py": {
       "maxDuration": 60,
       "memory": 1024
     },

@@ -7,6 +7,8 @@ $("#yr").textContent = new Date().getFullYear();
 // it still talks to the Vercel engine.
 const API = /(^|\.)vercel\.app$|^localhost$|^127\.0\.0\.1$/.test(location.hostname) ? "" : "https://fire-fetch.vercel.app";
 const sleep = ms => new Promise(r => setTimeout(r, ms));
+// Three copies of the engine on separate servers. If YouTube blocks one, the next one is asked.
+const ENGINES = ["/api/info", "/api/info2", "/api/info3"];
 
 let ci = 0;
 document.querySelectorAll("[data-split]").forEach(r => {
@@ -128,9 +130,9 @@ async function fetchIt() {
   const t0 = performance.now();
   try {
     let data = null, lastErr = null;
-    for (let a = 0; a < 3 && !data; a++) {
+    for (let a = 0; a < ENGINES.length && !data; a++) {
       try {
-        const r = await fetch(`${API}/api/info?url=${encodeURIComponent(url)}${a ? "&fresh=" + Date.now() : ""}`, { signal });
+        const r = await fetch(`${API}${ENGINES[a]}?url=${encodeURIComponent(url)}`, { signal });
         const j = await r.json().catch(() => ({ error: "The server took too long. Trying again…", retry: true }));
         if (r.ok && !j.error) { data = j; break; }
         lastErr = new Error(j.error || "Couldn't read that link.");
@@ -139,7 +141,7 @@ async function fetchIt() {
         if (signal.aborted) return;
         lastErr = e instanceof TypeError ? new Error("Couldn't reach Fire Fetch. Check your internet connection and try again.") : e;
       }
-      if (a < 2) { say(a ? "Almost there, one more try…" : "Busy for a second, trying again…"); await sleep(600 * (a + 1)); }
+      if (a < ENGINES.length - 1) { say(a ? "Almost there, trying the last server…" : "Busy for a second, trying another server…"); await sleep(300); }
     }
     if (my !== seq) return;
     if (!data) throw lastErr;
@@ -293,9 +295,13 @@ async function errText(r) {
 // If a download link is no longer accepted, get a fresh one for the same quality.
 async function renewToken(f) {
   if (!PAGE) return;
-  const r = await fetch(`${API}/api/info?url=${encodeURIComponent(PAGE)}&fresh=${Date.now()}`);
-  const j = await r.json().catch(() => ({}));
-  if (!r.ok || !j.items) return;
+  let j = null;
+  for (const ep of ENGINES) {
+    const r = await fetch(`${API}${ep}?url=${encodeURIComponent(PAGE)}&fresh=${Date.now()}`).catch(() => null);
+    j = r && r.ok ? await r.json().catch(() => null) : null;
+    if (j && j.items) break;
+  }
+  if (!j || !j.items) return;
   for (const it of j.items) for (const k of ["av", "video", "audio", "image"]) for (const g of it[k] || []) {
     if ((f.fid && g.fid === f.fid) || (!f.fid && g.height === f.height && g.ext === f.ext && g.abr === f.abr)) { f.token = g.token; return; }
   }

@@ -67,9 +67,13 @@ async function refresh(src, origin) {
   if (known && known.u !== src.u && Date.now() - known.t < 20 * 60e3) return Object.assign(src, { u: known.u, h: known.h });
   if (!refreshing.has(key)) {
     refreshing.set(key, (async () => {
-      const r = await fetch(`${origin}/api/info?url=${encodeURIComponent(d.p)}&fresh=${Date.now()}`, { signal: AbortSignal.timeout(55000) });
-      const j = await r.json().catch(() => ({}));
-      if (!r.ok) throw new Error(j.error || "refresh failed");
+      let j = {}, ok = false;
+      for (const ep of ["info", "info2", "info3"]) {   // same engine on 3 servers
+        const r = await fetch(`${origin}/api/${ep}?url=${encodeURIComponent(d.p)}&fresh=${Date.now()}`, { signal: AbortSignal.timeout(55000) }).catch(() => null);
+        j = r ? await r.json().catch(() => ({})) : {};
+        if (r && r.ok && j.items) { ok = true; break; }
+      }
+      if (!ok) throw new Error(j.error || "refresh failed");
       const pick = findMatch(j.items, d);
       const nd = pick && verify(pick.token);
       if (!nd) throw new Error("same quality not found");

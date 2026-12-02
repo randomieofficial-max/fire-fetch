@@ -1,40 +1,83 @@
+"""Fire Fetch engine: reads a video link and lists every file that can be downloaded.
+
+Speed + scale design:
+- Links are cleaned first (tracking junk removed), so every visitor asking for the same
+  video hits the same cached answer on Vercel's CDN instead of re-asking the site.
+- Answers are also kept in this server's memory for 30 minutes, and if many people ask
+  for the same video at the same moment only ONE lookup runs; everyone shares the result.
+- YouTube: tries the methods that currently work from Vercel, one after another (fast
+  fail), remembers which one worked last and starts with it next time. Mirrors are only
+  a last resort, so downloads come straight from YouTube's fast servers.
+"""
 from http.server import BaseHTTPRequestHandler
-from urllib.parse import urlparse, parse_qs
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from urllib.parse import urlparse, parse_qs, urlencode, urlunparse
+from concurrent.futures import ThreadPoolExecutor, as_completed, wait, FIRST_COMPLETED
 import base64
 import hashlib
 import hmac
 import json
 import os
 import re
+import threading
 import time
 import urllib.request
 
 import yt_dlp
 
 SECRET = os.environ.get("DL_SECRET", "").encode()
+YT_PROXY = os.environ.get("YT_PROXY", "").strip()  # optional: residential proxy, used only if YouTube blocks us
 KEEP_HEADERS = {"user-agent", "referer", "origin", "accept", "accept-language", "cookie"}
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0 Safari/537.36"
+TOKEN_LIFE = 6 * 3600
+CACHE_LIFE = 30 * 60
 
-PIPED_DEFAULT = [
-    "https://pipedapi.kavin.rocks",
-    "https://pipedapi.adminforge.de",
-    "https://api.piped.private.coffee",
-    "https://pipedapi.leptons.xyz",
-    "https://piped-api.lunar.icu",
-    "https://pipedapi.r4fo.com",
-]
-INVIDIOUS_DEFAULT = [
-    "https://inv.nadeko.net",
-    "https://invidious.nerdvpn.de",
-    "https://yewtu.be",
-    "https://invidious.f5.si",
-    "https://inv.tux.pizza",
-    "https://iv.ggtyler.dev",
-    "https://invidious.privacyredirect.com",
-]
-_cache = {"t": 0, "piped": PIPED_DEFAULT, "inv": INVIDIOUS_DEFAULT}
+# YouTube methods that give downloadable links from Vercel (tested Dec 2026), best first.
+# android_vr was removed: its links return 403 when downloading.
+# "mweb" needs a JavaScript runtime (deno, installed from requirements.txt) and is the method
+# that still gets through when YouTube shows the "confirm you're not a bot" wall.
+YT_CLIENTS = [["default"], ["tv_embedded"], ["android"], ["mweb"]]
+JS_CLIENTS = {"mweb"}
+_yt_order = list(range(len(YT_CLIENTS)))
+_yt_lock = threading.Lock()
 
+PIPED_DEFAULT = ["https://pipedapi.kavin.rocks", "https://api.piped.private.coffee", "https://pipedapi.adminforge.de"]
+INVIDIOUS_DEFAULT = ["https://inv.nadeko.net", "https://invidious.nerdvpn.de", "https://yewtu.be"]
+
+def _find_deno():
+    try:
+        import shutil
+        import stat
+        import deno
+        path = deno.find_deno_bin()
+        if not os.access(path, os.X_OK):  # read-only bundle without the run permission: copy once to /tmp
+            tmp = "/tmp/deno"
+            if not os.path.exists(tmp):
+                shutil.copy(path, tmp)
+                os.chmod(tmp, os.stat(tmp).st_mode | stat.S_IEXEC)
+            path = tmp
+        return path
+    except Exception as e:  # noqa: BLE001
+        print("deno not available:", str(e)[:200])
+        return None
+
+
+_deno = []
+
+
+def deno_path():
+    if not _deno:  # looked up only when first needed, so normal requests don't pay for it
+        _deno.append(_find_deno())
+    return _deno[0]
+
+_cache = {}           # normalized url -> (time, items, platform)
+_inflight = {}        # normalized url -> threading.Event
+_cache_lock = threading.Lock()
+
+TRACKING = re.compile(r"^(utm_.*|si|feature|igsh|igshid|ref_src|ref_url|fbclid|gclid|mibextid|share_id|"
+                      r"_r|_t|is_from_webapp|sender_device|sender_web_id|embeds_.*)$", re.I)
+
+
+# ---------------------------------------------------------------- helpers
 
 def sign(payload):
     raw = base64.urlsafe_b64encode(json.dumps(payload, separators=(",", ":")).encode()).decode().rstrip("=")
@@ -66,7 +109,7 @@ def reachable(url, headers=None):
 def platform_of(url):
     host = (urlparse(url).hostname or "").lower()
     table = [
-        ("youtube", ("youtube.com", "youtu.be")),
+        ("youtube", ("youtube.com", "youtu.be", "youtube-nocookie.com")),
         ("tiktok", ("tiktok.com",)),
         ("instagram", ("instagram.com",)),
         ("facebook", ("facebook.com", "fb.watch", "fb.com")),
@@ -89,6 +132,25 @@ def youtube_id(url):
     return m.group(1) if m else None
 
 
+def normalize(url):
+    """Same video -> same text, so caches work for everyone. Mirrors normalize() in app.js."""
+    url = url.strip()
+    if platform_of(url) == "youtube":
+        vid = youtube_id(url)
+        if vid:
+            return "https://www.youtube.com/watch?v=" + vid
+    try:
+        p = urlparse(url)
+        q = [(k, v) for k, v in parse_qs(p.query, keep_blank_values=True).items() if not TRACKING.match(k)]
+        query = urlencode([(k, v[0]) for k, v in sorted(q)])
+        host = (p.hostname or "").lower()
+        if host in ("twitter.com", "www.twitter.com", "mobile.twitter.com", "www.x.com", "mobile.x.com"):
+            host = "x.com"
+        return urlunparse(("https", host + (f":{p.port}" if p.port else ""), p.path.rstrip("/") or "/", "", query, ""))
+    except Exception:
+        return url
+
+
 def ext_from_mime(mime, fallback="mp4"):
     mime = (mime or "").lower()
     if "webm" in mime:
@@ -102,7 +164,9 @@ def ext_from_mime(mime, fallback="mp4"):
     return fallback
 
 
-def package(title, author, duration, thumb, fmts, expires, source):
+# ---------------------------------------------------------------- packaging
+
+def package(title, author, duration, thumb, fmts, expires, source, page):
     title = (title or "video").split("\n")[0][:140]
     best = {"av": {}, "video": {}, "audio": {}, "image": {}}
     seen = set()
@@ -145,14 +209,19 @@ def package(title, author, duration, thumb, fmts, expires, source):
                 label = f"{int(f['abr'])} kbps" if f.get("abr") else "Original"
             else:
                 label = f.get("label") or (f"{f['height']}p" if f.get("height") else "Original")
+            fid = str(f.get("fid") or "")
+            size = int(f.get("size") or 0)
             res.append({
                 "label": label,
                 "ext": ext,
-                "size": int(f.get("size") or 0),
+                "size": size,
                 "height": f.get("height") or 0,
                 "fps": int(f.get("fps") or 0),
                 "abr": int(f.get("abr") or 0),
-                "token": sign({"u": f["url"], "h": f.get("headers") or {}, "n": clean_name(title, ext), "e": expires}),
+                "fid": fid,
+                # p/f/k let the download step fetch a fresh link by itself if this one stops working
+                "token": sign({"u": f["url"], "h": f.get("headers") or {}, "n": clean_name(title, ext), "e": expires,
+                               "p": page, "f": fid, "k": kind, "hh": f.get("height") or 0, "x": ext, "s": size}),
             })
         return res
 
@@ -173,6 +242,8 @@ def has_media(item):
     return bool(item["av"] or item["video"] or item["audio"] or item["image"])
 
 
+# ---------------------------------------------------------------- yt-dlp
+
 def ytdlp_formats(ydl, info):
     formats = info.get("formats") or []
     if not formats and info.get("url"):
@@ -182,6 +253,8 @@ def ytdlp_formats(ydl, info):
         url = f.get("url")
         proto = (f.get("protocol") or "https").lower()
         if not url or proto not in ("http", "https") or f.get("fragments"):
+            continue
+        if "c=ANDROID_VR" in url:  # these links refuse downloads
             continue
         vc, ac = f.get("vcodec"), f.get("acodec")
         ext = (f.get("ext") or "mp4").lower()
@@ -213,7 +286,7 @@ def ytdlp_formats(ydl, info):
         except Exception:
             pass
         rows.append({
-            "url": url, "kind": kind, "height": height, "label": label,
+            "url": url, "kind": kind, "height": height, "label": label, "fid": fid,
             "abr": f.get("abr") or 0, "tbr": f.get("tbr") or 0, "fps": f.get("fps") or 0,
             "ext": "m4a" if (kind == "audio" and ext == "mp4") else ext,
             "vcodec": vc if vc not in (None, "none") else "",
@@ -223,17 +296,24 @@ def ytdlp_formats(ydl, info):
     return rows
 
 
-def via_ytdlp(url):
+def via_ytdlp(url, clients=None, proxy=None):
     opts = {
         "quiet": True,
         "no_warnings": True,
         "skip_download": True,
         "noplaylist": True,
         "cachedir": False,
-        "socket_timeout": 15,
-        "extractor_args": {"youtube": {"player_client": ["tv_simply", "android_vr", "web_embedded", "default"]}},
+        "socket_timeout": 12,
+        "retries": 1,
+        "extractor_retries": 0,
     }
-    expires = int(time.time()) + 6 * 3600
+    if clients:
+        opts["extractor_args"] = {"youtube": {"player_client": clients}}
+        needs_js = bool(JS_CLIENTS & set(clients))
+        opts["js_runtimes"] = {"deno": {"path": deno_path()}} if (needs_js and deno_path()) else {}
+    if proxy:
+        opts["proxy"] = proxy
+    expires = int(time.time()) + TOKEN_LIFE
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(url, download=False)
         entries = info.get("entries") if info.get("_type") in ("playlist", "multi_video") else None
@@ -244,32 +324,19 @@ def via_ytdlp(url):
             items.append(package(
                 e.get("title") or e.get("description"),
                 e.get("uploader") or e.get("channel") or e.get("creator"),
-                e.get("duration"), thumb, ytdlp_formats(ydl, e), expires, "main",
+                e.get("duration"), thumb, ytdlp_formats(ydl, e), expires, "main", url,
             ))
     return [i for i in items if has_media(i)]
 
 
-def refresh_instances():
-    if time.time() - _cache["t"] < 1800:
-        return
-    _cache["t"] = time.time()
-    try:
-        data = get_json("https://api.invidious.io/instances.json?sort_by=health", timeout=3)
-        uris = [v.get("uri") for _, v in data if v.get("api") and v.get("type") == "https" and v.get("uri")]
-        if uris:
-            _cache["inv"] = list(dict.fromkeys(uris[:8] + INVIDIOUS_DEFAULT))
-    except Exception:
-        pass
-    try:
-        data = get_json("https://piped-instances.kavin.rocks/", timeout=3)
-        apis = [d.get("api_url") for d in data if d.get("api_url")]
-        if apis:
-            _cache["piped"] = list(dict.fromkeys(PIPED_DEFAULT[:2] + apis[:8]))
-    except Exception:
-        pass
+def rich(items):
+    """A YouTube answer is only 'good' if it has real quality choices, not just one 360p file."""
+    return any(len(i["video"]) + len(i["av"]) >= 2 for i in items)
 
 
-def via_piped(api, vid):
+# ---------------------------------------------------------------- YouTube mirrors (last resort)
+
+def via_piped(api, vid, page):
     d = get_json(f"{api.rstrip('/')}/streams/{vid}")
     if d.get("error") or not (d.get("videoStreams") or d.get("audioStreams")):
         raise RuntimeError(d.get("error") or "no streams")
@@ -279,29 +346,23 @@ def via_piped(api, vid):
             continue
         h, w = s.get("height") or 0, s.get("width") or 0
         height = min(h, w) if (h and w) else (h or int(re.sub(r"\D", "", s.get("quality") or "0") or 0))
-        rows.append({
-            "url": s["url"], "kind": "video" if s.get("videoOnly") else "av", "height": height,
-            "tbr": (s.get("bitrate") or 0) / 1000, "fps": s.get("fps") or 0,
-            "ext": ext_from_mime(s.get("mimeType")), "vcodec": s.get("codec") or "",
-            "size": s.get("contentLength") or 0,
-        })
+        rows.append({"url": s["url"], "kind": "video" if s.get("videoOnly") else "av", "height": height,
+                     "tbr": (s.get("bitrate") or 0) / 1000, "fps": s.get("fps") or 0, "fid": s.get("itag") or "",
+                     "ext": ext_from_mime(s.get("mimeType")), "vcodec": s.get("codec") or "",
+                     "size": s.get("contentLength") or 0})
     for s in d.get("audioStreams") or []:
-        if not s.get("url"):
-            continue
-        rows.append({
-            "url": s["url"], "kind": "audio", "abr": (s.get("bitrate") or 0) / 1000,
-            "ext": ext_from_mime(s.get("mimeType"), "m4a"), "size": s.get("contentLength") or 0,
-        })
+        if s.get("url"):
+            rows.append({"url": s["url"], "kind": "audio", "abr": (s.get("bitrate") or 0) / 1000, "fid": s.get("itag") or "",
+                         "ext": ext_from_mime(s.get("mimeType"), "m4a"), "size": s.get("contentLength") or 0})
     test = next((r for r in rows if r["kind"] in ("av", "video")), rows[0])
     if not reachable(test["url"]):
         raise RuntimeError("piped stream unreachable")
-    item = package(d.get("title"), d.get("uploader"), d.get("duration"),
-                   d.get("thumbnailUrl") or f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg",
-                   rows, int(time.time()) + 4 * 3600, "mirror")
+    item = package(d.get("title"), d.get("uploader"), d.get("duration"), f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg",
+                   rows, int(time.time()) + 4 * 3600, "mirror", page)
     return [item] if has_media(item) else []
 
 
-def via_invidious(inst, vid):
+def via_invidious(inst, vid, page):
     base = inst.rstrip("/")
     d = get_json(f"{base}/api/v1/videos/{vid}?local=true")
     if d.get("error"):
@@ -318,77 +379,123 @@ def via_invidious(inst, vid):
 
     rows = []
     for s in d.get("formatStreams") or []:
-        rows.append({
-            "url": absu(s.get("url")), "kind": "av", "height": short_side(s.get("size"), s.get("resolution")),
-            "ext": s.get("container") or "mp4", "vcodec": s.get("encoding") or "avc1",
-        })
+        rows.append({"url": absu(s.get("url")), "kind": "av", "height": short_side(s.get("size"), s.get("resolution")),
+                     "ext": s.get("container") or "mp4", "vcodec": s.get("encoding") or "avc1", "fid": s.get("itag") or ""})
     for s in d.get("adaptiveFormats") or []:
         t = s.get("type") or ""
         if t.startswith("audio"):
-            rows.append({
-                "url": absu(s.get("url")), "kind": "audio", "abr": int(s.get("bitrate") or 0) / 1000,
-                "ext": "m4a" if "mp4" in t else ext_from_mime(t, "m4a"), "size": int(s.get("clen") or 0),
-            })
+            rows.append({"url": absu(s.get("url")), "kind": "audio", "abr": int(s.get("bitrate") or 0) / 1000,
+                         "ext": "m4a" if "mp4" in t else ext_from_mime(t, "m4a"), "size": int(s.get("clen") or 0),
+                         "fid": s.get("itag") or ""})
         elif t.startswith("video"):
-            rows.append({
-                "url": absu(s.get("url")), "kind": "video",
-                "height": short_side(s.get("size"), s.get("resolution")),
-                "tbr": int(s.get("bitrate") or 0) / 1000, "fps": s.get("fps") or 0,
-                "ext": s.get("container") or ext_from_mime(t), "vcodec": s.get("encoding") or t,
-                "size": int(s.get("clen") or 0),
-            })
+            rows.append({"url": absu(s.get("url")), "kind": "video", "height": short_side(s.get("size"), s.get("resolution")),
+                         "tbr": int(s.get("bitrate") or 0) / 1000, "fps": s.get("fps") or 0,
+                         "ext": s.get("container") or ext_from_mime(t), "vcodec": s.get("encoding") or t,
+                         "size": int(s.get("clen") or 0), "fid": s.get("itag") or ""})
     rows = [r for r in rows if r.get("url")]
     if not rows:
         raise RuntimeError("no streams")
     test = next((r for r in rows if r["kind"] == "av"), rows[0])
     if not reachable(test["url"]):
         raise RuntimeError("invidious stream unreachable")
-    thumbs = d.get("videoThumbnails") or []
-    thumb = next((t.get("url") for t in thumbs if t.get("quality") in ("maxresdefault", "high", "sddefault")), None)
-    item = package(d.get("title"), d.get("author"), d.get("lengthSeconds"),
-                   thumb if thumb and thumb.startswith("http") else f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg",
-                   rows, int(time.time()) + 4 * 3600, "mirror")
+    item = package(d.get("title"), d.get("author"), d.get("lengthSeconds"), f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg",
+                   rows, int(time.time()) + 4 * 3600, "mirror", page)
     return [item] if has_media(item) else []
 
 
-def youtube_race(url):
-    vid = youtube_id(url)
-    jobs = [("main", via_ytdlp, (url,))]
-    if vid:
-        refresh_instances()
-        jobs += [("piped " + p, via_piped, (p, vid)) for p in _cache["piped"][:5]]
-        jobs += [("inv " + i, via_invidious, (i, vid)) for i in _cache["inv"][:6]]
+def mirrors(vid, page):
+    jobs = [(via_piped, (p, vid, page)) for p in PIPED_DEFAULT] + [(via_invidious, (i, vid, page)) for i in INVIDIOUS_DEFAULT]
     pool = ThreadPoolExecutor(max_workers=len(jobs))
-    futs = {pool.submit(fn, *args): name for name, fn, args in jobs}
-    errors = []
     try:
-        for fut in as_completed(futs, timeout=45):
+        futs = [pool.submit(fn, *a) for fn, a in jobs]
+        for fut in as_completed(futs, timeout=14):
             try:
                 items = fut.result()
                 if items:
-                    print("youtube winner:", futs[fut])
                     return items
-            except Exception as e:  # noqa: BLE001
-                errors.append(f"{futs[fut]}: {str(e)[:160]}")
-    except Exception as e:  # noqa: BLE001
-        errors.append(f"timeout: {e}")
+            except Exception:
+                pass
+    except Exception:
+        pass
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
-    print("youtube race failed:", " | ".join(errors)[:2000])
-    main_err = next((e for e in errors if e.startswith("main")), "")
-    raise RuntimeError(main_err or "all sources failed")
+    return []
 
+
+# ---------------------------------------------------------------- YouTube
+
+def youtube(url):
+    """Try working methods fast, best-known first. A second method starts if the first is slow
+    (hedging), so a stuck request never makes the visitor wait long."""
+    with _yt_lock:
+        order = list(_yt_order)
+    errors, fallback = [], None
+    pool = ThreadPoolExecutor(max_workers=len(order))
+    try:
+        pending = {}
+        queue = list(order)
+
+        def launch():
+            idx = queue.pop(0)
+            pending[pool.submit(via_ytdlp, url, YT_CLIENTS[idx])] = idx
+
+        launch()
+        while pending:
+            done, _ = wait(list(pending), timeout=3.5, return_when=FIRST_COMPLETED)
+            if not done:  # slow: start the next method alongside
+                if queue:
+                    launch()
+                continue
+            for fut in done:
+                idx = pending.pop(fut)
+                try:
+                    items = fut.result()
+                except Exception as e:  # noqa: BLE001
+                    errors.append(str(e))
+                    items = []
+                if items and rich(items):
+                    with _yt_lock:  # remember the winner for next time
+                        if idx in _yt_order:
+                            _yt_order.remove(idx)
+                        _yt_order.insert(0, idx)
+                    return items
+                if items and not fallback:
+                    fallback = items
+            if not pending and queue:
+                launch()
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+    if YT_PROXY:
+        try:
+            items = via_ytdlp(url, ["default"], YT_PROXY)
+            if items:
+                return items
+        except Exception as e:  # noqa: BLE001
+            errors.append("proxy: " + str(e))
+    if fallback:
+        return fallback
+    vid = youtube_id(url)
+    if vid:
+        items = mirrors(vid, url)
+        if items:
+            return items
+    print("youtube failed:", " | ".join(e[:160] for e in errors)[:1500])
+    raise RuntimeError(errors[0] if errors else "all sources failed")
+
+
+# ---------------------------------------------------------------- X backup
 
 def x_fallback(url):
     m = re.search(r"/status(?:es)?/(\d+)", url)
     if not m:
         return []
-    data = get_json(f"https://api.fxtwitter.com/i/status/{m.group(1)}", timeout=12)
+    data = get_json(f"https://api.fxtwitter.com/i/status/{m.group(1)}", timeout=10)
     tw = data.get("tweet") or {}
     media = tw.get("media") or {}
     title = (tw.get("text") or "X video").split("\n")[0][:140] or "X video"
     author = (tw.get("author") or {}).get("name") or ""
-    expires = int(time.time()) + 6 * 3600
+    expires = int(time.time()) + TOKEN_LIFE
     items = []
     for v in media.get("videos") or []:
         rows = []
@@ -397,17 +504,18 @@ def x_fallback(url):
                 continue
             q = re.search(r"/(\d+)x(\d+)/", x["url"])
             rows.append({"url": x["url"], "kind": "av", "ext": "mp4", "tbr": (x.get("bitrate") or 0) / 1000,
+                         "fid": str(x.get("bitrate") or ""),
                          "height": min(int(q.group(1)), int(q.group(2))) if q else 0})
         if not rows and v.get("url"):
             rows = [{"url": v["url"], "kind": "av", "ext": "mp4"}]
-        it = package(title, author, v.get("duration"), v.get("thumbnail_url"), rows, expires, "mirror")
+        it = package(title, author, v.get("duration"), v.get("thumbnail_url"), rows, expires, "mirror", url)
         if has_media(it):
             items.append(it)
     for ph in media.get("photos") or []:
         if ph.get("url"):
             items.append(package(title, author, 0, ph["url"],
-                                 [{"url": ph["url"], "kind": "image", "ext": "jpg", "label": "Photo"}],
-                                 expires, "mirror"))
+                                 [{"url": ph["url"], "kind": "image", "ext": "jpg", "label": "Photo", "fid": "photo"}],
+                                 expires, "mirror", url))
     return items
 
 
@@ -418,7 +526,13 @@ def friendly_error(msg, platform):
             return "This YouTube video is private."
         if "age" in m and ("confirm" in m or "restricted" in m):
             return "This YouTube video is age-restricted, so it can't be fetched without an account."
-        return "YouTube and all the backup sources are busy right now. Try again in a minute."
+        if "members" in m:
+            return "This YouTube video is for channel members only."
+        if "not available" in m and "country" in m:
+            return "This YouTube video is blocked in our server's country."
+        if "unavailable" in m or "removed" in m or "terminated" in m:
+            return "This YouTube video is unavailable or was removed."
+        return "YouTube is busy right now. Try again in a few seconds."
     if "authentication is required" in m or "logged-in" in m or "cookies" in m:
         return "This site only lets signed-in accounts fetch videos right now, so Fire Fetch can't get this one."
     if "private" in m or "login" in m or "log in" in m:
@@ -430,37 +544,97 @@ def friendly_error(msg, platform):
     return "Couldn't read that link. Check it opens in your browser, then try again."
 
 
+# ---------------------------------------------------------------- lookup with cache + sharing
+
+def lookup(url, platform):
+    if platform == "youtube":
+        return youtube(url)
+    try:
+        return via_ytdlp(url)
+    except Exception as e:  # noqa: BLE001
+        if platform == "x":
+            try:
+                items = x_fallback(url)
+                if items:
+                    return items
+            except Exception as e2:  # noqa: BLE001
+                print("x fallback error:", str(e2)[:300])
+        raise e
+
+
+def cached_lookup(url, platform, fresh=False):
+    now = time.time()
+    with _cache_lock:
+        for k in [k for k, v in _cache.items() if now - v[0] > CACHE_LIFE]:
+            _cache.pop(k, None)
+        hit = _cache.get(url)
+        if hit and not fresh:
+            return hit[1], True
+        ev = _inflight.get(url)
+        leader = ev is None
+        if leader:
+            ev = _inflight[url] = threading.Event()
+    if not leader:  # someone is already fetching this exact video: wait and share
+        ev.wait(50)
+        with _cache_lock:
+            hit = _cache.get(url)
+        if hit:
+            return hit[1], True
+    try:
+        items = lookup(url, platform)
+        if items:
+            with _cache_lock:
+                _cache[url] = (time.time(), items, platform)
+                if len(_cache) > 400:
+                    _cache.pop(next(iter(_cache)), None)
+        return items, False
+    finally:
+        if leader:
+            with _cache_lock:
+                _inflight.pop(url, None)
+            ev.set()
+
+
 class handler(BaseHTTPRequestHandler):
     def _send(self, code, body, cache=False):
         data = json.dumps(body).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Cache-Control", "public, s-maxage=900, max-age=0" if cache else "no-store")
+        # CDN keeps good answers 30 min, so popular videos never touch YouTube again
+        self.send_header("Cache-Control", "public, max-age=0, s-maxage=1800" if cache else "no-store")
+        self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
 
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
+        self.send_header("Access-Control-Max-Age", "86400")
+        self.end_headers()
+
     def do_GET(self):
+        if not SECRET:
+            return self._send(500, {"error": "Fire Fetch isn't set up yet (DL_SECRET is missing)."})
         qs = parse_qs(urlparse(self.path).query)
-        url = (qs.get("url") or [""])[0].strip()
-        if not re.match(r"^https?://", url):
+        raw = (qs.get("url") or [""])[0].strip()
+        if not re.match(r"^https?://", raw):
             return self._send(400, {"error": "Paste a full link that starts with https://"})
+        url = normalize(raw)
         platform = platform_of(url)
+        fresh = bool(qs.get("fresh"))
         t0 = time.time()
         try:
-            items = youtube_race(url) if platform == "youtube" else via_ytdlp(url)
+            items, hit = cached_lookup(url, platform, fresh)
         except Exception as e:  # noqa: BLE001
-            print("extract error:", url, str(e)[:500])
-            items = []
-            if platform == "x":
-                try:
-                    items = x_fallback(url)
-                except Exception as e2:  # noqa: BLE001
-                    print("x fallback error:", str(e2)[:300])
-            if not items:
-                if platform == "x" and "no video could be found" in str(e).lower():
-                    return self._send(422, {"error": "That post has no video or photo to download."})
-                return self._send(422, {"error": friendly_error(str(e), platform), "detail": str(e)[:300]})
+            msg = str(e)
+            print("extract error:", url, msg[:500])
+            if platform == "x" and "no video could be found" in msg.lower():
+                return self._send(422, {"error": "That post has no video or photo to download."})
+            retry = platform == "youtube" and not any(w in msg.lower() for w in ("private", "unavailable", "removed", "age", "members"))
+            return self._send(503 if retry else 422, {"error": friendly_error(msg, platform), "retry": retry, "detail": msg[:300]})
         if not items:
             return self._send(422, {"error": "Found the post, but it has no downloadable video or audio."})
-        return self._send(200, {"platform": platform, "items": items, "ms": int((time.time() - t0) * 1000)}, cache=True)
+        return self._send(200, {"platform": platform, "items": items, "ms": int((time.time() - t0) * 1000),
+                                "cached": hit}, cache=not fresh)

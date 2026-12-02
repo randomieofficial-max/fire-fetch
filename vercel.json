@@ -3,5 +3,8 @@
   "functions": {
     "api/info.py": { "maxDuration": 60, "memory": 1024 },
     "api/dl.js": { "maxDuration": 300 }
-  }
+  },
+  "headers": [
+    { "source": "/app.js", "headers": [{ "key": "Cache-Control", "value": "public, max-age=0, must-revalidate" }] }
+  ]
 }

@@ -4,4 +4,8 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from _engine import handler  # noqa: E402,F401
+import _engine  # noqa: E402
+
+
+class handler(_engine.handler):
+    pass
